@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Dual-Hand Holographic AR</title>
+<!-- MediaPipe loaded dynamically via import() -->
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    overflow: hidden;
+    font-family: 'SF Pro', 'Helvetica Neue', sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+  #canvas { display: block; position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
+  #video  { position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  #loading {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    color: #00FFFF; font-size: 18px; z-index: 100;
+    text-shadow: 0 0 16px #00FFFF; letter-spacing: 2px;
+    text-align: center;
+    display: flex; flex-direction: column; align-items: center; gap: 20px;
+  }
+  #start-btn {
+    background: transparent;
+    border: 2px solid #00FFFF;
+    color: #00FFFF;
+    padding: 12px 48px;
+    font-size: 16px;
+    letter-spacing: 4px;
+    cursor: pointer;
+    text-shadow: 0 0 10px #00FFFF;
+    box-shadow: 0 0 20px rgba(0, 255, 255, 0.3), inset 0 0 20px rgba(0, 255, 255, 0.1);
+    transition: all 0.3s;
+    display: none;
+  }
+  #start-btn:hover {
+    background: rgba(0, 255, 255, 0.1);
+    box-shadow: 0 0 40px rgba(0, 255, 255, 0.5), inset 0 0 30px rgba(0, 255, 255, 0.2);
+  }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline></video>
+<canvas id="canvas"></canvas>
+<div id="loading">
+    <span id="loading-text">● INITIALIZING</span>
+    <button id="start-btn">START</button>
+  </div>
+<script type="module">
+// ============================================================
+// 1. Particle — pure data
+// ============================================================
+class Particle {
+  constructor() {
+    this.x = 0;
+    this.y = 0;
+    this.vx = 0;
+    this.vy = 0;
+    this.life = 0;
+    this.maxLife = 1;
+    this.size = 2;
+    this.baseSize = 2;
+    this.colorIndex = 0;
+    this.glowIntensity = 0;
+    this.depth = 0.5; // 0=near, 1=far — affects alpha, size, speed
+    this.active = false;
+  }
+}
+
+// ============================================================
+// 2. ParticlePool — O(1) acquire, swap-remove compaction
+// ============================================================
+class ParticlePool {
+  constructor(maxSize) {
+    this.pool = new Array(maxSize);
+    for (let i = 0; i < maxSize; i++) {
+      this.pool[i] = new Particle();
+    }
+    this.activeCount = 0;
+    this.maxSize = maxSize;
+  }
+
+  acquire(count) {
+    const n = Math.min(Math.max(0, Math.floor(count)), this.maxSize - this.activeCount);
+    const result = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = this.pool[this.activeCount + i];
+      p.active = true;
+      result[i] = p;
+    }
+    this.activeCount += n;
+    return result;
+  }
+
+  compact() {
+    let i = 0;
+    while (i < this.activeCount) {
+      if (this.pool[i].life <= 0) {
+        this.activeCount--;
+        this.pool[i].active = false;
+        if (i < this.activeCount) {
+          this.pool[i] = this.pool[this.activeCount];
+          this.pool[this.activeCount].active = false;
+          // Don't increment i — recheck swapped-in particle
+        }
+      } else {
+        i++;
+      }
+    }
+  }
+
+  getActive() { return this.pool; }
+  getActiveCount() { return this.activeCount; }
+}
+
+// ============================================================
+// 3. LandmarkSmoother — temporal smoothing (lerp 0.35)
+// ============================================================
+class LandmarkSmoother {
+  constructor() {
+    this.prev = { left: null, right: null };
+    this.factor = 0.35;
+  }
+
+  smooth(side, landmarks) {
+    if (!this.prev[side]) {
+      this.prev[side] = landmarks.map(l => ({ x: l.x, y: l.y, z: l.z || 0 }));
+      return this.prev[side];
+    }
+    const prev = this.prev[side];
+    const result = new Array(landmarks.length);
+    for (let i = 0; i < landmarks.length; i++) {
+      const raw = landmarks[i];
+      const p = prev[i];
+      result[i] = {
+        x: p.x + (raw.x - p.x) * this.factor,
+        y: p.y + (raw.y - p.y) * this.factor,
+        z: p.z + ((raw.z || 0) - p.z) * this.factor,
+      };
+    }
+    this.prev[side] = result;
+    return result;
+  }
+
+  reset(side) {
+    this.prev[side] = null;
+  }
+}
+
+// ============================================================
+// 4. HandGestureDetector — MediaPipe wrapper + classification
+// ============================================================
+class HandGestureDetector {
+  constructor() {
+    this.handLandmarker = null;
+    this.results = null;
+    this.gestures = {
+      left:  { type: 'none', landmarks: null, palmCenter: null, extendedCount: 0 },
+      right: { type: 'none', landmarks: null, palmCenter: null, extendedCount: 0 },
+    };
+  }
+
+  async initialize() {
+    const { HandLandmarker, FilesetResolver } = await import(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.mjs'
+    );
+    const vision = await FilesetResolver.forVisionTasks(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm'
+    );
+
+    const modelPath = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task';
+
+    // Try GPU first, fall back to CPU
+    for (const delegate of ['GPU', 'CPU']) {
+      try {
+        this.handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: modelPath, delegate },
+          runningMode: 'VIDEO',
+          numHands: 2,
+        });
+        return;
+      } catch (e) {
+        if (delegate === 'CPU') throw e;
+        console.warn('GPU delegate failed, falling back to CPU');
+      }
+    }
+  }
+
+  detect(video, timestamp) {
+    try {
+      this.results = this.handLandmarker.detectForVideo(video, timestamp);
+    } catch (e) {
+      this.results = null;
+    }
+    return this.results;
+  }
+
+  classifyGestures() {
+    this.gestures.left.type = 'none';
+    this.gestures.right.type = 'none';
+
+    if (!this.results || !this.results.landmarks || this.results.landmarks.length === 0) {
+      return this.gestures;
+    }
+
+    for (let i = 0; i < this.results.landmarks.length; i++) {
+      const landmarks = this.results.landmarks[i];
+      const handedness = this.results.handedness[i][0];
+      const side = handedness.categoryName.toLowerCase();
+      const palmCenter = this._calcPalmCenter(landmarks);
+      const extendedCount = this._countExtendedFingers(landmarks, palmCenter);
+
+      let type;
+      if (extendedCount <= 1) type = 'fist';
+      else if (extendedCount >= 5) type = 'open';
+      else type = 'partial';
+
+      this.gestures[side] = { type, landmarks, palmCenter, extendedCount };
+    }
+    return this.gestures;
+  }
+
+  _calcPalmCenter(landmarks) {
+    const indices = [0, 5, 9, 13, 17]; // wrist + MCPs
+    let x = 0, y = 0, z = 0;
+    for (const i of indices) {
+      x += landmarks[i].x;
+      y += landmarks[i].y;
+      z += landmarks[i].z || 0;
+    }
+    return { x: x / 5, y: y / 5, z: z / 5 };
+  }
+
+  _countExtendedFingers(landmarks, palmCenter) {
+    // Index(5-8): tip=8 pip=6, Middle(9-12): tip=12 pip=10,
+    // Ring(13-16): tip=16 pip=14, Pinky(17-20): tip=20 pip=18
+    const fingers = [[8,6],[12,10],[16,14],[20,18]];
+    let count = 0;
+    for (const [tip, pip] of fingers) {
+      const tipDist = this._dist(landmarks[tip], palmCenter);
+      const pipDist = this._dist(landmarks[pip], palmCenter);
+      if (pipDist > 0 && tipDist / pipDist > 1.2) count++;
+    }
+    // Thumb: tip=4, ip=3, compare to wrist(0)
+    const thumbTip = this._dist(landmarks[4], landmarks[0]);
+    const thumbIp = this._dist(landmarks[3], landmarks[0]);
+    if (thumbIp > 0 && thumbTip / thumbIp > 1.2) count++;
+    return count;
+  }
+
+  _dist(a, b) {
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    const dz = (a.z || 0) - (b.z || 0);
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+}
+
+// ============================================================
+// 5. AmbientField — global plasma simulation layer
+// ============================================================
+class AmbientField {
+  constructor(w, h) {
+    this.w = w;
+    this.h = h;
+    this.time = Math.random() * 1000;
+
+    // Field state — heavy, inertial
+    this.compression = 0;       this.targetCompression = 0;
+    this.expansion = 0;         this.targetExpansion = 0;
+    this.rotation = 0;          this.targetRotation = 0;
+    this.turbulence = 0.15;     this.targetTurbulence = 0.15;
+
+    // Persistent circulation — exists with or without hands
+    this.globalFlowX = 0;
+    this.globalFlowY = 0;
+
+    // Field memory — residual motion echoes, slowly decay
+    this.residualFlowX = 0;
+    this.residualFlowY = 0;
+
+    // Propagation delay carrier
+    this.wavePhase = 0;
+
+    // Hand data set by App each frame
+    this.hands = [];
+  }
+
+  setDimensions(w, h) { this.w = w; this.h = h; }
+
+  setHands(hands) { this.hands = hands; }
+
+  update(dt) {
+    const cap = Math.min(dt, 0.05);
+    this.time += cap * 0.15;
+
+    // ── Large-scale circulation (exists independently) ──
+    this.globalFlowX = Math.sin(this.time * 0.08) * 28 + Math.cos(this.time * 0.053) * 16;
+    this.globalFlowY = Math.cos(this.time * 0.11) * 20 + Math.sin(this.time * 0.067) * 18;
+
+    // ── Compute target state from hands ──
+    this.targetCompression = 0;
+    this.targetExpansion = 0;
+    this.targetRotation = 0;
+    this.targetTurbulence = 0.12; // baseline
+
+    for (const hand of this.hands) {
+      // Map hand position to normalized screen coords [-1, 1]
+      const hnx = (hand.x / this.w) * 2 - 1;
+      const hny = (hand.y / this.h) * 2 - 1;
+
+      if (hand.gesture === 'fist') {
+        this.targetCompression += 0.6;
+        this.targetRotation += 0.5;
+        this.targetTurbulence -= 0.06;
+        // Inject directional energy into residual flow toward hand
+        this.residualFlowX += hnx * 0.3 * cap;
+        this.residualFlowY += hny * 0.3 * cap;
+      } else if (hand.gesture === 'open') {
+        this.targetExpansion += 0.5;
+        this.targetRotation -= 0.3;
+        this.targetTurbulence += 0.05;
+        // Inject outward energy
+        this.residualFlowX -= hnx * 0.2 * cap;
+        this.residualFlowY -= hny * 0.2 * cap;
+      }
+    }
+
+    // Clamp targets
+    this.targetCompression = Math.max(0, Math.min(1.2, this.targetCompression));
+    this.targetExpansion   = Math.max(0, Math.min(1.0, this.targetExpansion));
+    this.targetRotation    = Math.max(-0.8, Math.min(0.8, this.targetRotation));
+    this.targetTurbulence  = Math.max(0.03, Math.min(0.3, this.targetTurbulence));
+
+    // ── Heavy inertial interpolation ──
+    this.compression += (this.targetCompression - this.compression) * 0.20;
+    this.expansion   += (this.targetExpansion   - this.expansion)   * 0.18;
+    this.rotation    += (this.targetRotation    - this.rotation)    * 0.16;
+    this.turbulence  += (this.targetTurbulence  - this.turbulence)  * 0.14;
+
+    // ── Residual flow decay (field memory) ──
+    const residualDecay = 0.995;
+    this.residualFlowX *= residualDecay;
+    this.residualFlowY *= residualDecay;
+    // Clamp residual
+    const rMax = 40;
+    this.residualFlowX = Math.max(-rMax, Math.min(rMax, this.residualFlowX));
+    this.residualFlowY = Math.max(-rMax, Math.min(rMax, this.residualFlowY));
+
+    // ── Propagation wave phase ──
+    this.wavePhase += cap * 0.6;
+  }
+
+  getForce(x, y) {
+    let fx = 0, fy = 0;
+
+    // ── Layer 1: Global circulation + residual memory ──
+    fx += this.globalFlowX + this.residualFlowX;
+    fy += this.globalFlowY + this.residualFlowY;
+
+    // ── Layer 2: Very subtle base noise (barely perceptible when idle) ──
+    const nx = x * 0.003 + this.time;
+    const ny = y * 0.003 + this.time * 0.7;
+    const turb = this.turbulence;
+    fx += Math.sin(ny) * 2.5 * turb + Math.cos(nx * 0.7) * 1.5 * turb;
+    fy += Math.cos(nx) * 2.5 * turb + Math.sin(ny * 0.7) * 1.5 * turb;
+
+    // ── Layer 3: Hand-driven global field deformation ──
+    for (const hand of this.hands) {
+      const dx = hand.x - x;
+      const dy = hand.y - y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const safeDist = Math.max(dist, 0.5);
+      const nxh = dx / safeDist;
+      const nyh = dy / safeDist;
+
+      // Global long-range influence — NO cutoff
+      const fieldInfluence = 1.0 / (dist * 0.002 + 1.0);
+
+      // Propagation delay: far particles react later
+      const phaseOffset = Math.sin(this.wavePhase + dist * 0.0005) * 0.5 + 0.5;
+      const delayedInfluence = fieldInfluence * (0.7 + 0.3 * phaseOffset);
+
+      if (hand.gesture === 'fist') {
+        // Global collapse: flow toward hand
+        const strength = 2200 * this.compression;
+        fx += nxh * delayedInfluence * strength;
+        fy += nyh * delayedInfluence * strength;
+        // Inward spiral rotation
+        const rotStrength = 200 * this.rotation;
+        fx += -nyh * delayedInfluence * rotStrength;
+        fy +=  nxh * delayedInfluence * rotStrength;
+      } else if (hand.gesture === 'open') {
+        // Global expansion: flow away from hand
+        const strength = 1400 * (1 + this.expansion * 0.6);
+        fx -= nxh * delayedInfluence * strength;
+        fy -= nyh * delayedInfluence * strength;
+        // Outward rotation
+        const rotStrength = 35 * Math.abs(this.rotation);
+        fx -= -nyh * delayedInfluence * rotStrength;
+        fy -=  nxh * delayedInfluence * rotStrength;
+      }
+    }
+
+    return { x: fx, y: fy };
+  }
+}
+
+// ============================================================
+// 6. ParticleSystem — passive tracers, field-driven physics
+// ============================================================
+class ParticleSystem {
+  constructor(pool) {
+    this.pool = pool;
+    this.damping = 0.97;
+  }
+
+  // Non-uniform density: creates plasma "clouds" via low-freq clusters
+  _densityNoise(x01, y01) {
+    const sx = Math.sin(x01 * 7.3 + 1.2) * Math.cos(y01 * 5.7 + 2.1);
+    const sy = Math.sin(x01 * 4.1 + y01 * 3.3) * Math.cos(y01 * 6.3 + 0.8);
+    return 0.3 + 0.7 * Math.abs(sx * sy);
+  }
+
+  initAmbient(count, width, height) {
+    const particles = this.pool.acquire(count);
+    for (const p of particles) {
+      // Non-uniform distribution — density clouds
+      let px, py, tries = 0;
+      do {
+        px = Math.random() * width;
+        py = Math.random() * height;
+        tries++;
+      } while (tries < 5 && Math.random() > this._densityNoise(px / width, py / height));
+
+      p.x = px;
+      p.y = py;
+      p.vx = (Math.random() - 0.5) * 50;
+      p.vy = (Math.random() - 0.5) * 50;
+      p.life = 9999;
+      p.maxLife = 9999;
+      // Depth: 0 = near, 1 = far
+      p.depth = Math.random();
+      // Far particles are slightly smaller
+      const depthScale = 1 - p.depth * 0.35;
+      p.size = (1.0 + Math.pow(Math.random(), 2.0) * 2.2) * depthScale;
+      p.baseSize = p.size;
+      p.colorIndex = Math.floor(Math.random() * 3);
+      p.glowIntensity = 0.22 + Math.random() * 0.30;
+    }
+  }
+
+  update(dt, width, height, ambientField) {
+    const active = this.pool.getActive();
+    const count = this.pool.getActiveCount();
+    const cap = Math.min(dt, 0.05);
+
+    for (let i = 0; i < count; i++) {
+      const p = active[i];
+
+      // Sample global field — particles are passive tracers
+      if (ambientField && p.maxLife > 100) {
+        const f = ambientField.getForce(p.x, p.y);
+        // Depth affects velocity response: far particles respond slower
+        const depthFactor = 1 - p.depth * 0.4;
+        p.vx += f.x * cap * depthFactor;
+        p.vy += f.y * cap * depthFactor;
+      }
+
+      // Heavy damping — fluid feel
+      p.vx *= this.damping;
+      p.vy *= this.damping;
+
+      // Velocity clamp — soft, massive motion
+      const speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+      const maxSpeed = 1600 * (1 - p.depth * 0.2);
+      if (speed > maxSpeed) {
+        p.vx = (p.vx / speed) * maxSpeed;
+        p.vy = (p.vy / speed) * maxSpeed;
+      }
+
+      // Position update
+      p.x += p.vx * cap;
+      p.y += p.vy * cap;
+
+      // Life decay
+      p.life -= cap;
+
+      // Glow decay — gentle
+      p.glowIntensity = Math.max(0.03, p.glowIntensity * 0.91);
+
+      // Size return to base
+      p.size += (p.baseSize - p.size) * 0.06;
+
+      // Wrap around bounds
+      const m = 60;
+      if (p.x < -m) p.x = width + m;
+      else if (p.x > width + m) p.x = -m;
+      if (p.y < -m) p.y = height + m;
+      else if (p.y > height + m) p.y = -m;
+    }
+
+    this.pool.compact();
+  }
+}
+
+// ============================================================
+// 7. Renderer — layered canvas rendering + glow pipeline
+// ============================================================
+class Renderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.offCanvas = document.createElement('canvas');
+    this.offCtx = this.offCanvas.getContext('2d');
+    this.glowSprite = null;
+    this.colors = ['#00FFFF', '#66CCFF', '#88FFFF'];
+    this.width = 0;
+    this.height = 0;
+  }
+
+  resize(w, h) {
+    this.width = w;
+    this.height = h;
+    this.canvas.width = w;
+    this.canvas.height = h;
+    this.offCanvas.width = w;
+    this.offCanvas.height = h;
+    this._buildGlowSprite();
+  }
+
+  _buildGlowSprite() {
+    const size = 64;
+    const c = document.createElement('canvas');
+    c.width = size; c.height = size;
+    const ctx = c.getContext('2d');
+    const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    g.addColorStop(0,    'rgba(255,255,255,1)');
+    g.addColorStop(0.12, 'rgba(255,255,255,0.85)');
+    g.addColorStop(0.35, 'rgba(255,255,255,0.35)');
+    g.addColorStop(0.7,  'rgba(255,255,255,0.05)');
+    g.addColorStop(1,    'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    this.glowSprite = c;
+  }
+
+  render(video, particleSystem, gestures) {
+    const ctx = this.ctx;
+    const w = this.width;
+    const h = this.height;
+
+    // ── Layer 1: Deep space background ──
+    const spaceGrad = ctx.createRadialGradient(w * 0.3, h * 0.4, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.8);
+    spaceGrad.addColorStop(0, '#0a0a1a');
+    spaceGrad.addColorStop(0.4, '#060612');
+    spaceGrad.addColorStop(1, '#020208');
+    ctx.fillStyle = spaceGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // ── Layer 2: Faint camera ghost (barely visible) ──
+    ctx.save();
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+    ctx.globalAlpha = 0.08;
+    ctx.drawImage(video, 0, 0, w, h);
+    ctx.restore();
+    ctx.globalAlpha = 1;
+
+    // ── Layer 3: Motion blur ──
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.10)';
+    ctx.fillRect(0, 0, w, h);
+
+    // ── Build offscreen glow layer (Layer 4: particle field) ──
+    const off = this.offCtx;
+    off.clearRect(0, 0, w, h);
+    off.globalCompositeOperation = 'source-over';
+
+    const active = particleSystem.pool.getActive();
+    const count = particleSystem.pool.getActiveCount();
+
+    for (let i = 0; i < count; i++) {
+      const p = active[i];
+      const lifeRatio = Math.max(0, p.life / Math.max(p.maxLife, 0.001));
+
+      // Depth parallax: far particles are dimmer, smaller
+      const depthAlpha = 1 - p.depth * 0.5;
+      const depthSize = 1 - p.depth * 0.35;
+
+      const alpha = lifeRatio * (0.4 + p.glowIntensity * 0.55) * depthAlpha;
+      const spriteScale = p.size * (1 + p.glowIntensity * 0.6) * depthSize;
+
+      // Glow sprite stamp
+      const s = spriteScale * 3.8;
+      off.globalAlpha = alpha;
+      off.drawImage(this.glowSprite, p.x - s / 2, p.y - s / 2, s, s);
+
+      // Colored aura
+      off.globalAlpha = alpha * 0.65;
+      off.fillStyle = this.colors[p.colorIndex];
+      off.beginPath();
+      off.arc(p.x, p.y, spriteScale * 1.5, 0, Math.PI * 2);
+      off.fill();
+
+      // Soft core
+      off.globalAlpha = alpha * 0.95;
+      off.fillStyle = 'rgba(230,250,255,0.75)';
+      off.beginPath();
+      off.arc(p.x, p.y, spriteScale * 0.32, 0, Math.PI * 2);
+      off.fill();
+    }
+    off.globalAlpha = 1;
+
+    // Composite glow onto main canvas with additive blending
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(this.offCanvas, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+
+    // ── Layer 5: Subtle palm tracking dots ──
+    this._drawPalmDots(ctx, gestures);
+  }
+
+  _drawPalmDots(ctx, gestures) {
+    for (const side of ['left', 'right']) {
+      const g = gestures[side];
+      if (!g.palmCenter) continue;
+      ctx.fillStyle = 'rgba(180,255,255,0.35)';
+      ctx.shadowBlur = 6;
+      ctx.shadowColor = 'rgba(0,255,255,0.4)';
+      ctx.beginPath();
+      ctx.arc(g.palmCenter.x, g.palmCenter.y, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+  }
+}
+
+// ============================================================
+// 8. App — orchestrator, lifecycle, interaction dispatch
+// ============================================================
+class App {
+  constructor() {
+    this.video  = document.getElementById('video');
+    this.canvas = document.getElementById('canvas');
+    this.pool   = new ParticlePool(14000);
+    this.particleSystem = new ParticleSystem(this.pool);
+    this.gestureDetector = new HandGestureDetector();
+    this.smoother = new LandmarkSmoother();
+    this.ambientField = null; // created after resize
+    this.renderer = new Renderer(this.canvas);
+
+    this.lastDetectionTime = 0;
+    this.detectionInterval = 33;
+    this.lastFrameTime = 0;
+    this.running = false;
+    this.frameCount = 0;
+
+    // Screen-space gesture state
+    this.screenGestures = {
+      left:  { type: 'none', landmarks: null, palmCenter: null, extendedCount: 0 },
+      right: { type: 'none', landmarks: null, palmCenter: null, extendedCount: 0 },
+    };
+
+    // Debounce + hand-loss tracking
+    this.gestureHistory = { left: [], right: [] };
+    this.handLostTime   = { left: 0, right: 0 };
+  }
+
+  async init() {
+    const loading = document.getElementById('loading');
+    const loadingText = document.getElementById('loading-text');
+    const startBtn = document.getElementById('start-btn');
+
+    // Show start button, wait for user click
+    loadingText.textContent = 'DUAL-HAND HOLOGRAPHIC AR';
+    startBtn.style.display = 'block';
+
+    await new Promise(resolve => {
+      startBtn.addEventListener('click', resolve, { once: true });
+    });
+
+    startBtn.style.display = 'none';
+
+    // Step 1: Camera — try relaxed constraints
+    loadingText.textContent = '● REQUESTING CAMERA...';
+    const constraints = [
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ];
+
+    let stream = null;
+    let lastError = null;
+
+    for (const c of constraints) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(c);
+        if (stream) break;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    if (!stream) {
+      loadingText.textContent = '❌ CAMERA DENIED — ' + (lastError?.message || 'unknown error');
+      startBtn.style.display = 'block';
+      startBtn.textContent = 'RETRY';
+      startBtn.style.color = '#FF2FD4';
+      startBtn.style.borderColor = '#FF2FD4';
+      throw lastError || new Error('Camera not available');
+    }
+
+    this.video.srcObject = stream;
+    try {
+      await this.video.play();
+    } catch (e) {
+      loadingText.textContent = '❌ VIDEO PLAY FAILED';
+      throw e;
+    }
+
+    // Wait for metadata (with 5s timeout safety)
+    await Promise.race([
+      new Promise(r => { this.video.onloadedmetadata = r; }),
+      new Promise(r => setTimeout(r, 5000)),
+    ]);
+    if (!this.video.videoWidth) {
+      // If metadata still not loaded, proceed anyway
+      await new Promise(r => setTimeout(r, 500));
+    }
+
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.renderer.resize(w, h);
+    this.ambientField = new AmbientField(w, h);
+
+    // Step 2: MediaPipe (with GPU fallback)
+    loadingText.textContent = '● LOADING MEDIAPIPE (WASM + MODEL)...';
+    try {
+      await this.gestureDetector.initialize();
+    } catch (e) {
+      console.warn('MediaPipe init failed:', e);
+      loadingText.textContent = '❌ MEDIAPIPE LOAD FAILED';
+      throw e;
+    }
+
+    loading.style.display = 'none';
+
+    // Spawn ambient particles
+    this.particleSystem.initAmbient(12000, w, h);
+
+    window.addEventListener('resize', () => this._onResize());
+
+    this.running = true;
+    this.lastFrameTime = performance.now();
+    requestAnimationFrame(t => this.loop(t));
+  }
+
+  loop(timestamp) {
+    if (!this.running) return;
+    this.frameCount++;
+
+    const dt = Math.min((timestamp - this.lastFrameTime) / 1000, 0.05);
+    this.lastFrameTime = timestamp;
+
+    // ── MediaPipe detection (throttled ~30fps) ──
+    if (timestamp - this.lastDetectionTime >= this.detectionInterval) {
+      if (this.video.readyState >= 2) {
+        this.gestureDetector.detect(this.video, timestamp);
+        this.gestureDetector.classifyGestures();
+        this._processGestures();
+      }
+      this.lastDetectionTime = timestamp;
+    }
+
+    // ── Update ambient field ──
+    this.ambientField.update(dt);
+
+    // ── Interactions ──
+    this._handleInteractions(dt);
+
+    // ── Physics update ──
+    this.particleSystem.update(dt, this.renderer.width, this.renderer.height, this.ambientField);
+
+    // ── Render ──
+    this.renderer.render(this.video, this.particleSystem, this.screenGestures);
+
+    requestAnimationFrame(t => this.loop(t));
+  }
+
+  _processGestures() {
+    const w = this.renderer.width;
+    const h = this.renderer.height;
+    const now = performance.now();
+
+    for (const side of ['left', 'right']) {
+      const raw = this.gestureDetector.gestures[side];
+
+      if (raw.type === 'none') {
+        if (this.handLostTime[side] === 0) {
+          this.handLostTime[side] = now;
+        }
+        if (now - this.handLostTime[side] > 200) {
+          this.screenGestures[side].type = 'none';
+          this.screenGestures[side].landmarks = null;
+          this.screenGestures[side].palmCenter = null;
+          this.smoother.reset(side);
+        }
+        continue;
+      }
+
+      this.handLostTime[side] = 0;
+
+      // Smooth landmarks (normalized space)
+      const smoothed = this.smoother.smooth(side, raw.landmarks);
+
+      // Convert to screen coords: mirror X, scale to canvas
+      const screenLandmarks = smoothed.map(l => ({
+        x: (1 - l.x) * w,
+        y: l.y * h,
+      }));
+
+      const palmNorm = raw.palmCenter;
+      const palmScreen = {
+        x: (1 - palmNorm.x) * w,
+        y: palmNorm.y * h,
+      };
+
+      // 2-frame debounce
+      this.gestureHistory[side].push(raw.type);
+      if (this.gestureHistory[side].length > 3) {
+        this.gestureHistory[side].shift();
+      }
+      const history = this.gestureHistory[side];
+      const consensus = (history.length >= 2 && history[history.length - 1] === history[history.length - 2])
+        ? history[history.length - 1]
+        : history[history.length - 1];
+
+      this.screenGestures[side] = {
+        type: consensus,
+        landmarks: screenLandmarks,
+        palmCenter: palmScreen,
+        extendedCount: raw.extendedCount,
+      };
+    }
+  }
+
+  _handleInteractions(dt) {
+    // Collect active hand positions + gestures → feed to global field
+    const hands = [];
+    for (const side of ['left', 'right']) {
+      const g = this.screenGestures[side];
+      if (g.palmCenter && g.type !== 'partial') {
+        hands.push({ x: g.palmCenter.x, y: g.palmCenter.y, gesture: g.type });
+      }
+    }
+    this.ambientField.setHands(hands);
+  }
+
+  _onResize() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    this.renderer.resize(w, h);
+    if (this.ambientField) this.ambientField.setDimensions(w, h);
+  }
+}
+
+// ============================================================
+// Bootstrap
+// ============================================================
+const app = new App();
+app.init().catch(err => {
+  console.error(err);
+});
+</script>
+</body>
+</html>
